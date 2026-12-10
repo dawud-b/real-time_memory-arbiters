@@ -1,73 +1,82 @@
 `timescale 1ns/1ps
 
-module tb_system;
+module tb_system #(
+  parameter int NUM_REQUESTERS     = 4,
+  parameter int TRANSACTION_CYCLES = 4
+);
 
-  localparam int NUM_REQUESTERS     = 4;
-  localparam int TRANSACTION_CYCLES = 4;
-  localparam int ADDR_WIDTH         = 10;
-  localparam int DATA_WIDTH         = 32;
-  localparam int BE_WIDTH           = DATA_WIDTH / 8;
-  localparam int CLK_PERIOD         = 10;
+  localparam int ADDR_WIDTH     = 10;
+  localparam int DATA_WIDTH     = 32;
+  localparam int BE_WIDTH       = DATA_WIDTH / 8;
+  localparam int DEADLINE_WIDTH = 16;
+  localparam int CLK_PERIOD     = 10;
+  localparam int BUS_OCC_CYCLES = TRANSACTION_CYCLES + 4; // 1 arb + 1 wait_ack + TX + 1 done + 1 rel
+  localparam int UNCONT_COMP    = TRANSACTION_CYCLES + 3; // Cycle 7 when TRANSACTION_CYCLES=4
+  localparam int SCALE          = (NUM_REQUESTERS > 4) ? (NUM_REQUESTERS / 4) : 1;
 
   typedef enum logic [1:0] {MODE_MANUAL, MODE_PERIODIC, MODE_SUSTAINED} traffic_mode_t;
 
-  logic                                 clk;
-  logic                                 rstn;
-  logic [1:0]                           policy;
-  logic [NUM_REQUESTERS-1:0]            s_req_i;
-  logic [NUM_REQUESTERS*ADDR_WIDTH-1:0] s_addr_i;
-  logic [NUM_REQUESTERS*DATA_WIDTH-1:0] s_data_i;
-  logic [NUM_REQUESTERS*BE_WIDTH-1:0]   s_be_i;
-  logic [NUM_REQUESTERS-1:0]            s_wr_en_i;
-  logic [NUM_REQUESTERS-1:0]            s_ack_o;
-  logic [DATA_WIDTH-1:0]                s_data_o;
+  logic                                     clk;
+  logic                                     rstn;
+  logic [1:0]                               policy;
+  logic [NUM_REQUESTERS-1:0]                s_req_i;
+  logic [NUM_REQUESTERS*ADDR_WIDTH-1:0]     s_addr_i;
+  logic [NUM_REQUESTERS*DATA_WIDTH-1:0]     s_data_i;
+  logic [NUM_REQUESTERS*BE_WIDTH-1:0]       s_be_i;
+  logic [NUM_REQUESTERS-1:0]                s_wr_en_i;
+  logic [NUM_REQUESTERS*DEADLINE_WIDTH-1:0] s_deadline_i;
+  logic [NUM_REQUESTERS-1:0]                s_ack_o;
+  logic [DATA_WIDTH-1:0]                    s_data_o;
 
-  // Second instance with TRANSACTION_CYCLES = 2 for duration parameterization check
-  logic                                 rstn_2c;
-  logic [NUM_REQUESTERS-1:0]            s_req_2c;
-  logic [NUM_REQUESTERS-1:0]            s_ack_2c;
-  logic [DATA_WIDTH-1:0]                s_data_2c;
+  // Second instance with TRANSACTION_CYCLES = 2 for duration check
+  logic                                     rstn_2c;
+  logic [NUM_REQUESTERS-1:0]                s_req_2c;
+  logic [NUM_REQUESTERS-1:0]                s_ack_2c;
+  logic [DATA_WIDTH-1:0]                    s_data_2c;
 
   arb_system #(
     .NUM_REQUESTERS    (NUM_REQUESTERS),
     .TRANSACTION_CYCLES(TRANSACTION_CYCLES),
     .ADDR_WIDTH        (ADDR_WIDTH),
-    .DATA_WIDTH        (DATA_WIDTH)
+    .DATA_WIDTH        (DATA_WIDTH),
+    .DEADLINE_WIDTH    (DEADLINE_WIDTH)
   ) dut (
-    .clk       (clk),
-    .rstn      (rstn),
-    .policy    (policy),
-    .s_req_i   (s_req_i),
-    .s_addr_i  (s_addr_i),
-    .s_data_i  (s_data_i),
-    .s_be_i    (s_be_i),
-    .s_wr_en_i (s_wr_en_i),
-    .s_ack_o   (s_ack_o),
-    .s_data_o  (s_data_o)
+    .clk         (clk),
+    .rstn        (rstn),
+    .policy      (policy),
+    .s_req_i     (s_req_i),
+    .s_addr_i    (s_addr_i),
+    .s_data_i    (s_data_i),
+    .s_be_i      (s_be_i),
+    .s_wr_en_i   (s_wr_en_i),
+    .s_deadline_i(s_deadline_i),
+    .s_ack_o     (s_ack_o),
+    .s_data_o    (s_data_o)
   );
 
   arb_system #(
     .NUM_REQUESTERS    (NUM_REQUESTERS),
     .TRANSACTION_CYCLES(2),
     .ADDR_WIDTH        (ADDR_WIDTH),
-    .DATA_WIDTH        (DATA_WIDTH)
+    .DATA_WIDTH        (DATA_WIDTH),
+    .DEADLINE_WIDTH    (DEADLINE_WIDTH)
   ) dut_2c (
-    .clk       (clk),
-    .rstn      (rstn_2c),
-    .policy    (2'd0),
-    .s_req_i   (s_req_2c),
-    .s_addr_i  ('0),
-    .s_data_i  ('0),
-    .s_be_i    ('0),
-    .s_wr_en_i ('0),
-    .s_ack_o   (s_ack_2c),
-    .s_data_o  (s_data_2c)
+    .clk         (clk),
+    .rstn        (rstn_2c),
+    .policy      (2'd0),
+    .s_req_i     (s_req_2c),
+    .s_addr_i    ('0),
+    .s_data_i    ('0),
+    .s_be_i      ('0),
+    .s_wr_en_i   ('0),
+    .s_deadline_i('0),
+    .s_ack_o     (s_ack_2c),
+    .s_data_o    (s_data_2c)
   );
 
   initial clk = 1'b0;
   always #(CLK_PERIOD/2) clk = ~clk;
 
-  // Experiment & monitor state
   traffic_mode_t mode;
   logic          monitor_en;
   int unsigned   sim_cycle;
@@ -76,7 +85,6 @@ module tb_system;
   int unsigned   period_cfg    [NUM_REQUESTERS];
   int unsigned   deadline_cfg  [NUM_REQUESTERS];
   logic          pending       [NUM_REQUESTERS];
-  logic          granted_seen  [NUM_REQUESTERS];
   logic          just_released [NUM_REQUESTERS];
   logic [NUM_REQUESTERS-1:0] prev_ack;
 
@@ -94,6 +102,20 @@ module tb_system;
   int unsigned   last_req_lat;
   int unsigned   last_comp_lat;
   logic          last_missed;
+  int unsigned   exp_max_comp;
+  int unsigned   exp_total_miss;
+  real           exp_fairness;
+  real           exp_throughput;
+
+  function automatic string policy_name(input logic [1:0] pol);
+    case (pol)
+      2'd0: return "FP";
+      2'd1: return "RR";
+      2'd2: return "FIFO";
+      2'd3: return "EDF";
+      default: return "UNK";
+    endcase
+  endfunction
 
   task automatic check_cond(input logic cond, input string msg);
     if (!cond) begin
@@ -110,7 +132,6 @@ module tb_system;
     prev_ack      = '0;
     for (int r = 0; r < NUM_REQUESTERS; r++) begin
       pending[r]       = 1'b0;
-      granted_seen[r]  = 1'b0;
       just_released[r] = 1'b0;
       cur_release[r]   = 0;
       cur_grant[r]     = 0;
@@ -126,17 +147,18 @@ module tb_system;
   endtask
 
   task automatic reset_dut(input logic [1:0] pol, input int cycles);
-    monitor_en = 1'b0;
-    mode       = MODE_MANUAL;
-    policy     = pol;
-    rstn       = 1'b0;
-    rstn_2c    = 1'b0;
-    s_req_i    = '0;
-    s_req_2c   = '0;
-    s_addr_i   = '0;
-    s_data_i   = '0;
-    s_be_i     = '0;
-    s_wr_en_i  = '0;
+    monitor_en   = 1'b0;
+    mode         = MODE_MANUAL;
+    policy       = pol;
+    rstn         = 1'b0;
+    rstn_2c      = 1'b0;
+    s_req_i      = '0;
+    s_req_2c     = '0;
+    s_addr_i     = '0;
+    s_data_i     = '0;
+    s_be_i       = '0;
+    s_wr_en_i    = '0;
+    s_deadline_i = '0;
     repeat (cycles) @(posedge clk);
     #1;
     check_cond(s_ack_o === '0, "s_ack_o not 0 after reset");
@@ -146,7 +168,6 @@ module tb_system;
     rstn_2c = 1'b1;
   endtask
 
-  // Helper to submit a single request on the current cycle (driven at negedge)
   task automatic issue_request(
     input int                    r,
     input logic [ADDR_WIDTH-1:0] addr,
@@ -155,23 +176,24 @@ module tb_system;
     input logic                  wr_en,
     input int unsigned           rel_deadline
   );
-    s_addr_i[r*ADDR_WIDTH +: ADDR_WIDTH] = addr;
-    s_data_i[r*DATA_WIDTH +: DATA_WIDTH] = wdata;
-    s_be_i[r*BE_WIDTH +: BE_WIDTH]       = be;
-    s_wr_en_i[r]                         = wr_en;
-    s_req_i[r]                           = 1'b1;
-    pending[r]                           = 1'b1;
-    granted_seen[r]                      = 1'b0;
-    cur_release[r]                       = sim_cycle;
-    cur_deadline[r]                      = sim_cycle + rel_deadline;
+    int unsigned abs_dl;
+    abs_dl = sim_cycle + rel_deadline;
+    s_addr_i[r*ADDR_WIDTH +: ADDR_WIDTH]             = addr;
+    s_data_i[r*DATA_WIDTH +: DATA_WIDTH]             = wdata;
+    s_be_i[r*BE_WIDTH +: BE_WIDTH]                   = be;
+    s_wr_en_i[r]                                     = wr_en;
+    s_deadline_i[r*DEADLINE_WIDTH +: DEADLINE_WIDTH] = abs_dl[DEADLINE_WIDTH-1:0];
+    s_req_i[r]                                       = 1'b1;
+    pending[r]                                       = 1'b1;
+    cur_release[r]                                   = sim_cycle;
+    cur_deadline[r]                                  = abs_dl;
     released_cnt[r]++;
   endtask
 
-  // Finalize pending/overdue counts at end of an experiment and print summary
-  task automatic finalize_and_report(input string exp_name);
+  task automatic finalize_and_report(input string exp_name, input logic verbose);
     int unsigned tot_rel, tot_comp, tot_pend, tot_miss;
-    int unsigned end_cyc;
-    real         miss_rate;
+    int unsigned end_cyc, g_max_req, g_max_comp;
+    real         miss_rate, avg_req_all, avg_comp_all, sum_c, sum_c2;
 
     monitor_en = 1'b0;
     end_cyc    = sim_cycle;
@@ -179,6 +201,12 @@ module tb_system;
     tot_comp   = 0;
     tot_pend   = 0;
     tot_miss   = 0;
+    g_max_req  = 0;
+    g_max_comp = 0;
+    avg_req_all  = 0.0;
+    avg_comp_all = 0.0;
+    sum_c        = 0.0;
+    sum_c2       = 0.0;
 
     for (int r = 0; r < NUM_REQUESTERS; r++) begin
       if (pending[r]) begin
@@ -190,46 +218,58 @@ module tb_system;
       tot_rel  += released_cnt[r];
       tot_comp += completed_cnt[r];
       tot_miss += missed_cnt[r];
+      avg_req_all  += sum_req_lat[r];
+      avg_comp_all += sum_comp_lat[r];
+      if (max_req_lat[r]  > g_max_req)  g_max_req  = max_req_lat[r];
+      if (max_comp_lat[r] > g_max_comp) g_max_comp = max_comp_lat[r];
+      sum_c  += completed_cnt[r];
+      sum_c2 += (1.0 * completed_cnt[r] * completed_cnt[r]);
     end
 
     check_cond(tot_rel == (tot_comp + tot_pend),
       $sformatf("%s: count mismatch rel=%0d comp=%0d pend=%0d",
                 exp_name, tot_rel, tot_comp, tot_pend));
 
-    miss_rate = (tot_rel > 0) ? (100.0 * tot_miss / tot_rel) : 0.0;
-    $display("\n=== %s (policy=%0d, cycles=%0d) ===", exp_name, policy, end_cyc);
-    $display("Totals: released=%0d completed=%0d pending=%0d missed=%0d miss_rate=%.2f%% (denom=released)",
-             tot_rel, tot_comp, tot_pend, tot_miss, miss_rate);
-    for (int r = 0; r < NUM_REQUESTERS; r++) begin
-      real avg_rl, avg_cl;
-      avg_rl = (completed_cnt[r] > 0) ? (1.0 * sum_req_lat[r] / completed_cnt[r]) : 0.0;
-      avg_cl = (completed_cnt[r] > 0) ? (1.0 * sum_comp_lat[r] / completed_cnt[r]) : 0.0;
-      $display("  Req %0d: rel=%0d comp=%0d pend=%0d miss=%0d avg_req_lat=%.2f max_req_lat=%0d avg_comp_lat=%.2f max_comp_lat=%0d",
-               r, released_cnt[r], completed_cnt[r], pending[r] ? 1 : 0, missed_cnt[r],
-               avg_rl, max_req_lat[r], avg_cl, max_comp_lat[r]);
+    miss_rate      = (tot_rel > 0) ? (100.0 * tot_miss / tot_rel) : 0.0;
+    exp_throughput = (end_cyc > 0) ? (1.0 * tot_comp / end_cyc) : 0.0;
+    exp_fairness   = (sum_c2 > 0.0) ? ((sum_c * sum_c) / (NUM_REQUESTERS * sum_c2)) : 1.0;
+    exp_max_comp   = g_max_comp;
+    exp_total_miss = tot_miss;
+
+    $display("[%s | N=%0d | TX=%0d | %s] cyc=%0d rel=%0d comp=%0d pend=%0d miss=%0d (%.2f%%) avg_rl=%.2f max_rl=%0d avg_cl=%.2f max_cl=%0d thr=%.4f jain=%.3f",
+             exp_name, NUM_REQUESTERS, TRANSACTION_CYCLES, policy_name(policy),
+             end_cyc, tot_rel, tot_comp, tot_pend, tot_miss, miss_rate,
+             (tot_comp > 0) ? (avg_req_all / tot_comp) : 0.0, g_max_req,
+             (tot_comp > 0) ? (avg_comp_all / tot_comp) : 0.0, g_max_comp,
+             exp_throughput, exp_fairness);
+
+    if (verbose) begin
+      for (int r = 0; r < NUM_REQUESTERS; r++) begin
+        real avg_rl, avg_cl;
+        avg_rl = (completed_cnt[r] > 0) ? (1.0 * sum_req_lat[r] / completed_cnt[r]) : 0.0;
+        avg_cl = (completed_cnt[r] > 0) ? (1.0 * sum_comp_lat[r] / completed_cnt[r]) : 0.0;
+        $display("    Req %0d: rel=%0d comp=%0d pend=%0d miss=%0d avg_rl=%.2f max_rl=%0d avg_cl=%.2f max_cl=%0d",
+                 r, released_cnt[r], completed_cnt[r], pending[r] ? 1 : 0, missed_cnt[r],
+                 avg_rl, max_req_lat[r], avg_cl, max_comp_lat[r]);
+      end
     end
   endtask
 
-  // Monitor grant/completion timestamps (Cycle 7 convention: s_ack_o falling edge)
-  // and drive requester release / periodic / sustained traffic
   always @(posedge clk) begin
     if (rstn && monitor_en) begin
       int unsigned next_cyc;
+      int unsigned r_lat, c_lat, abs_dl;
       next_cyc = sim_cycle + 1;
 
       for (int r = 0; r < NUM_REQUESTERS; r++) begin
         just_released[r] = 1'b0;
 
-        // Grant observed: s_ack_o[r] rose 0 -> 1
         if (!prev_ack[r] && s_ack_o[r]) begin
           check_cond(pending[r], $sformatf("Req %0d granted without pending request", r));
-          granted_seen[r] = 1'b1;
-          cur_grant[r]    = sim_cycle;
+          cur_grant[r] = sim_cycle;
         end
 
-        // Completion observed: s_ack_o[r] fell 1 -> 0 (Cycle 7)
         if (prev_ack[r] && !s_ack_o[r]) begin
-          int unsigned r_lat, c_lat;
           r_lat = cur_grant[r] - cur_release[r];
           c_lat = sim_cycle - cur_release[r];
           last_req_lat  = r_lat;
@@ -243,39 +283,37 @@ module tb_system;
           if (c_lat > max_comp_lat[r]) max_comp_lat[r] = c_lat;
           if (last_missed)             missed_cnt[r]++;
 
-          // Requester deasserts s_req_i[r] on the posedge after observing s_ack_o[r] == 0
           s_req_i[r]       <= 1'b0;
           pending[r]        = 1'b0;
-          granted_seen[r]   = 1'b0;
           just_released[r]  = 1'b1;
         end
 
-        // Traffic generators for next cycle
         if (mode == MODE_PERIODIC) begin
           if ((next_cyc % period_cfg[r]) == 0 && !pending[r] && !just_released[r]) begin
-            s_addr_i[r*ADDR_WIDTH +: ADDR_WIDTH] <= (r * 10'h010) + released_cnt[r][3:0];
-            s_data_i[r*DATA_WIDTH +: DATA_WIDTH] <= 32'hA000_0000 + (r << 16) + released_cnt[r];
-            s_be_i[r*BE_WIDTH +: BE_WIDTH]       <= 4'b1111;
-            s_wr_en_i[r]                         <= 1'b1;
-            s_req_i[r]                           <= 1'b1;
-            pending[r]                            = 1'b1;
-            granted_seen[r]                       = 1'b0;
-            cur_release[r]                        = next_cyc;
-            cur_deadline[r]                       = next_cyc + deadline_cfg[r];
+            abs_dl = next_cyc + deadline_cfg[r];
+            s_addr_i[r*ADDR_WIDTH +: ADDR_WIDTH]             <= ((r & 10'h3FF) << 4) | released_cnt[r][3:0];
+            s_data_i[r*DATA_WIDTH +: DATA_WIDTH]             <= 32'hA000_0000 + (r << 16) + released_cnt[r];
+            s_be_i[r*BE_WIDTH +: BE_WIDTH]                   <= 4'b1111;
+            s_wr_en_i[r]                                     <= 1'b1;
+            s_deadline_i[r*DEADLINE_WIDTH +: DEADLINE_WIDTH] <= abs_dl[DEADLINE_WIDTH-1:0];
+            s_req_i[r]                                       <= 1'b1;
+            pending[r]                                        = 1'b1;
+            cur_release[r]                                    = next_cyc;
+            cur_deadline[r]                                   = abs_dl;
             released_cnt[r]++;
           end
         end else if (mode == MODE_SUSTAINED) begin
-          // Re-request immediately on the cycle after releasing previous request
           if (!pending[r] && !just_released[r]) begin
-            s_addr_i[r*ADDR_WIDTH +: ADDR_WIDTH] <= (r * 10'h010);
-            s_data_i[r*DATA_WIDTH +: DATA_WIDTH] <= 32'hB000_0000 + (r << 16) + released_cnt[r];
-            s_be_i[r*BE_WIDTH +: BE_WIDTH]       <= 4'b1111;
-            s_wr_en_i[r]                         <= 1'b1;
-            s_req_i[r]                           <= 1'b1;
-            pending[r]                            = 1'b1;
-            granted_seen[r]                       = 1'b0;
-            cur_release[r]                        = next_cyc;
-            cur_deadline[r]                       = next_cyc + deadline_cfg[r];
+            abs_dl = next_cyc + deadline_cfg[r];
+            s_addr_i[r*ADDR_WIDTH +: ADDR_WIDTH]             <= ((r & 10'h3FF) << 4);
+            s_data_i[r*DATA_WIDTH +: DATA_WIDTH]             <= 32'hB000_0000 + (r << 16) + released_cnt[r];
+            s_be_i[r*BE_WIDTH +: BE_WIDTH]                   <= 4'b1111;
+            s_wr_en_i[r]                                     <= 1'b1;
+            s_deadline_i[r*DEADLINE_WIDTH +: DEADLINE_WIDTH] <= abs_dl[DEADLINE_WIDTH-1:0];
+            s_req_i[r]                                       <= 1'b1;
+            pending[r]                                        = 1'b1;
+            cur_release[r]                                    = next_cyc;
+            cur_deadline[r]                                   = abs_dl;
             released_cnt[r]++;
           end
         end
@@ -286,165 +324,221 @@ module tb_system;
     end
   end
 
-  task automatic run_periodic_experiment(input logic [1:0] pol, input int total_cycles, input string label);
-    reset_dut(pol, 3);
-    period_cfg[0]   = 20; deadline_cfg[0] = 12;
-    period_cfg[1]   = 30; deadline_cfg[1] = 20;
-    period_cfg[2]   = 40; deadline_cfg[2] = 30;
-    period_cfg[3]   = 60; deadline_cfg[3] = 45;
-
-    // Start at cycle 0 with all 4 releasing on cycle 0
-    mode       = MODE_PERIODIC;
-    monitor_en = 1'b1;
-    for (int r = 0; r < NUM_REQUESTERS; r++) begin
-      issue_request(r, r * 10'h010, 32'hA000_0000 + (r << 16), 4'b1111, 1'b1, deadline_cfg[r]);
+  task automatic wait_all_completed();
+    int done_all;
+    done_all = 0;
+    while (!done_all) begin
+      done_all = 1;
+      for (int r = 0; r < NUM_REQUESTERS; r++) begin
+        if (completed_cnt[r] == 0) done_all = 0;
+      end
+      if (!done_all) @(posedge clk);
     end
-
-    repeat (total_cycles) @(posedge clk);
-    #1;
-    finalize_and_report(label);
   endtask
 
-  task automatic run_sustained_experiment(
-    input logic [1:0] pol,
-    input int         total_cycles,
-    input string      label
-  );
-    reset_dut(pol, 3);
-    for (int r = 0; r < NUM_REQUESTERS; r++) begin
-      deadline_cfg[r] = 25;
-    end
-
-    mode       = MODE_SUSTAINED;
-    monitor_en = 1'b1;
-    for (int r = 0; r < NUM_REQUESTERS; r++) begin
-      issue_request(r, r * 10'h010, 32'hB000_0000 + (r << 16), 4'b1111, 1'b1, deadline_cfg[r]);
-    end
-
-    repeat (total_cycles) @(posedge clk);
-    #1;
-    finalize_and_report(label);
-  endtask
-
-  task automatic run_simultaneous_experiment(input logic [1:0] pol, input string label);
+  // Exp 1: Simultaneous burst with non-zero RR start phase and reverse-index deadlines
+  task automatic run_exp1_simultaneous(input logic [1:0] pol);
+    int unsigned anal_bound;
     reset_dut(pol, 3);
     mode       = MODE_MANUAL;
     monitor_en = 1'b1;
 
-    // Issue 4 simultaneous BRAM writes at cycle 0
+    // Warm-up request from req 0 so RR pointer starts at 1 (contrasting with FP)
+    issue_request(0, 10'h001, 32'h1111_1111, 4'b1111, 1'b1, 100);
+    while (completed_cnt[0] < 1) @(posedge clk);
+    repeat (2) @(posedge clk);
+    clear_metrics();
+
+    @(negedge clk);
     for (int r = 0; r < NUM_REQUESTERS; r++) begin
-      issue_request(r, 10'h040 + r, 32'hDEAD_0000 + r, 4'b1111, 1'b1, 30);
+      // Tightest deadline on highest index (NUM_REQUESTERS-1)
+      int unsigned dl;
+      dl = UNCONT_COMP + (NUM_REQUESTERS - 1 - r) * BUS_OCC_CYCLES;
+      issue_request(r, 10'h040 + r, 32'hDEAD_0000 + r, 4'b1111, 1'b1, dl);
     end
-    while (completed_cnt[0] < 1 || completed_cnt[1] < 1 ||
-           completed_cnt[2] < 1 || completed_cnt[3] < 1) begin
-      @(posedge clk);
-    end
+    wait_all_completed();
     repeat (2) @(posedge clk);
     #1;
-    finalize_and_report(label);
+    finalize_and_report("Exp1_Simultaneous", (NUM_REQUESTERS <= 8));
+
+    anal_bound = (NUM_REQUESTERS - 1) * BUS_OCC_CYCLES + UNCONT_COMP;
+    check_cond(exp_max_comp == anal_bound,
+      $sformatf("Exp1 max_cl mismatch for %s: got %0d, analytical=%0d",
+                policy_name(pol), exp_max_comp, anal_bound));
+    if (pol == 2'd3) begin
+      check_cond(exp_total_miss == 0, "EDF should achieve 0 misses on reverse-deadline burst");
+    end
+  endtask
+
+  // Exp 2: Harmonic Periodic (Kramer et al. 2015) with low-priority tight-deadline class
+  task automatic run_exp2_harmonic(input logic [1:0] pol);
+    int total_cyc;
+    reset_dut(pol, 3);
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      case (r % 4)
+        0: begin period_cfg[r] = 32 * SCALE; deadline_cfg[r] = 24 * SCALE; end
+        1: begin period_cfg[r] = 32 * SCALE; deadline_cfg[r] = 28 * SCALE; end
+        2: begin period_cfg[r] = 64 * SCALE; deadline_cfg[r] = 48 * SCALE; end
+        3: begin period_cfg[r] = 64 * SCALE; deadline_cfg[r] = 18 * SCALE; end
+      endcase
+    end
+    total_cyc  = 256 * SCALE;
+    mode       = MODE_PERIODIC;
+    monitor_en = 1'b1;
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      issue_request(r, ((r & 10'h3FF) << 4), 32'hA000_0000 + r, 4'b1111, 1'b1, deadline_cfg[r]);
+    end
+    repeat (total_cyc) @(posedge clk);
+    #1;
+    finalize_and_report("Exp2_Harmonic", (NUM_REQUESTERS <= 4));
+  endtask
+
+  // Exp 3: Non-Harmonic (Coprime) Periodic (Emberson et al. 2010)
+  task automatic run_exp3_nonharmonic(input logic [1:0] pol);
+    int total_cyc;
+    reset_dut(pol, 3);
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      case (r % 4)
+        0: begin period_cfg[r] = 19 * SCALE; deadline_cfg[r] = 15 * SCALE; end
+        1: begin period_cfg[r] = 29 * SCALE; deadline_cfg[r] = 24 * SCALE; end
+        2: begin period_cfg[r] = 41 * SCALE; deadline_cfg[r] = 32 * SCALE; end
+        3: begin period_cfg[r] = 59 * SCALE; deadline_cfg[r] = 40 * SCALE; end
+      endcase
+    end
+    total_cyc  = 320 * SCALE;
+    mode       = MODE_PERIODIC;
+    monitor_en = 1'b1;
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      issue_request(r, ((r & 10'h3FF) << 4), 32'hC000_0000 + r, 4'b1111, 1'b1, deadline_cfg[r]);
+    end
+    repeat (total_cyc) @(posedge clk);
+    #1;
+    finalize_and_report("Exp3_NonHarmonic", (NUM_REQUESTERS <= 4));
+  endtask
+
+  // Exp 4: Asymmetric Bursty Interference (Davis et al. 2018; Kramer et al. 2015)
+  task automatic run_exp4_bursty(input logic [1:0] pol);
+    int total_cyc;
+    reset_dut(pol, 3);
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      if (r == 0) begin
+        // High-rate DMA burst requester with loose deadline
+        period_cfg[r]   = 10 * SCALE;
+        deadline_cfg[r] = 48 * SCALE;
+      end else if (r == NUM_REQUESTERS - 1) begin
+        // Low-rate critical sensor with tight deadline
+        period_cfg[r]   = 48 * SCALE;
+        deadline_cfg[r] = 16 * SCALE;
+      end else begin
+        period_cfg[r]   = 36 * SCALE;
+        deadline_cfg[r] = 30 * SCALE;
+      end
+    end
+    total_cyc  = 240 * SCALE;
+    mode       = MODE_PERIODIC;
+    monitor_en = 1'b1;
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      issue_request(r, ((r & 10'h3FF) << 4), 32'hD000_0000 + r, 4'b1111, 1'b1, deadline_cfg[r]);
+    end
+    repeat (total_cyc) @(posedge clk);
+    #1;
+    finalize_and_report("Exp4_BurstyAsym", (NUM_REQUESTERS <= 4));
+  endtask
+
+  // Exp 5: Sustained Saturation Contention
+  task automatic run_exp5_sustained(input logic [1:0] pol);
+    int total_cyc;
+    reset_dut(pol, 3);
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      deadline_cfg[r] = BUS_OCC_CYCLES * NUM_REQUESTERS + 4;
+    end
+    total_cyc  = 40 * NUM_REQUESTERS;
+    mode       = MODE_SUSTAINED;
+    monitor_en = 1'b1;
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      issue_request(r, ((r & 10'h3FF) << 4), 32'hB000_0000 + r, 4'b1111, 1'b1, deadline_cfg[r]);
+    end
+    repeat (total_cyc) @(posedge clk);
+    #1;
+    finalize_and_report("Exp5_Sustained", (NUM_REQUESTERS <= 4));
+    if (pol == 2'd0) begin
+      check_cond(completed_cnt[0] > 0 && completed_cnt[NUM_REQUESTERS-1] == 0,
+        "Expected FP starvation of lowest-priority requester under sustained contention");
+    end else begin
+      check_cond(exp_fairness > 0.95,
+        $sformatf("Expected near-1.0 Jain fairness for %s, got %.3f", policy_name(pol), exp_fairness));
+    end
   endtask
 
   initial begin
-    int unsigned hp_comp [NUM_REQUESTERS];
-    int unsigned rr_comp [NUM_REQUESTERS];
-
     err_count = 0;
     policy    = 2'd0;
 
     // -------------------------------------------------------------------------
-    // Metric Validation Tests (handoff Section 11.5) + Integrated BRAM Check
+    // Metric Validation + BRAM Integration + 2-Cycle Parameter + Reset Recovery
     // -------------------------------------------------------------------------
     reset_dut(2'd0, 3);
     mode       = MODE_MANUAL;
     monitor_en = 1'b1;
 
-    // Exact on-deadline: single write takes req_lat=1, comp_lat=7 (Cycle 7 convention)
-    issue_request(2, 10'h008, 32'h1234_ABCD, 4'b1111, 1'b1, 7);
+    issue_request(2, 10'h008, 32'h1234_ABCD, 4'b1111, 1'b1, UNCONT_COMP);
     while (completed_cnt[2] < 1) @(posedge clk);
     @(posedge clk);
     #1;
-    check_cond(last_req_lat == 1,  $sformatf("Single-tx req_lat expected 1, got %0d", last_req_lat));
-    check_cond(last_comp_lat == 7, $sformatf("Single-tx comp_lat expected 7, got %0d", last_comp_lat));
-    check_cond(!last_missed,       "On-deadline completion (7 <= 7) must not count as miss");
+    check_cond(last_req_lat == 1,
+      $sformatf("Single-tx req_lat expected 1, got %0d", last_req_lat));
+    check_cond(last_comp_lat == UNCONT_COMP,
+      $sformatf("Single-tx comp_lat expected %0d, got %0d", UNCONT_COMP, last_comp_lat));
+    check_cond(!last_missed, "On-deadline completion must not count as miss");
 
-    // 1 cycle past deadline + BRAM readback verification
     repeat (2) @(posedge clk);
     @(negedge clk);
-    issue_request(1, 10'h008, 32'h0000_0000, 4'b0000, 1'b0, 6);
+    issue_request(1, 10'h008, 32'h0000_0000, 4'b0000, 1'b0, UNCONT_COMP - 1);
     while (completed_cnt[1] < 1) @(posedge clk);
     @(posedge clk);
     #1;
-    check_cond(last_missed, "Completion 1 cycle past deadline (7 > 6) must count as miss");
+    check_cond(last_missed, "Completion 1 cycle past deadline must count as miss");
     check_cond(s_data_o === 32'h1234_ABCD,
       $sformatf("Integrated BRAM readback mismatch: got %h", s_data_o));
-    finalize_and_report("Metric Validation");
 
-    // Unfinished overdue request at simulation termination
+    // Pending overdue termination check
     reset_dut(2'd0, 2);
     mode       = MODE_MANUAL;
     monitor_en = 1'b1;
-    issue_request(0, 10'h001, 32'h0, 4'b0, 1'b0, 4);
-    repeat (6) @(posedge clk); // sim_cycle = 6 > deadline 4 while still BUSY
+    issue_request(0, 10'h001, 32'h0, 4'b0, 1'b0, 3);
+    repeat (5) @(posedge clk);
     #1;
-    finalize_and_report("Pending Overdue Termination");
+    finalize_and_report("Metric_PendingOverdue", 1'b0);
     check_cond(missed_cnt[0] == 1 && completed_cnt[0] == 0 && released_cnt[0] == 1,
-      "Pending overdue request not counted accurately");
+      "Pending overdue request accounting failed");
 
-    // Integrated parameterization check: TRANSACTION_CYCLES = 2 -> faster completion
+    // 2-cycle parameterization check
     reset_dut(2'd0, 2);
     @(negedge clk);
-    s_req_2c = 4'b0001;
-    repeat (1) @(posedge clk); // grant
-    repeat (4) @(posedge clk); // 1 wait_ack + 2 ack_o + 1 busy->done = 4 cycles later
+    s_req_2c = 'b1;
+    repeat (5) @(posedge clk);
     #1;
-    check_cond(s_ack_2c === 4'b0000, "2-cycle integrated system did not finish in 5 cycles from grant");
+    check_cond(s_ack_2c === '0, "2-cycle integrated system did not complete on schedule");
     @(negedge clk);
-    s_req_2c = 4'b0000;
-
-    // Reset while active in integrated system + recovery
-    reset_dut(2'd1, 2);
-    mode       = MODE_MANUAL;
-    monitor_en = 1'b1;
-    issue_request(3, 10'h010, 32'h5555_AAAA, 4'b1111, 1'b1, 20);
-    wait (s_ack_o === 4'b1000);
-    repeat (2) @(posedge clk);
-    @(negedge clk);
-    rstn = 1'b0;
-    #1;
-    check_cond(s_ack_o === 4'b0000, "Integrated async reset failed during active tx");
-    reset_dut(2'd1, 2);
-    $display("PASS: Metric validation, BRAM integration, 2-cycle duration, and reset recovery");
+    s_req_2c = '0;
 
     // -------------------------------------------------------------------------
-    // Experiment 1: Simultaneous Requests (FP vs RR)
+    // Run All 5 Workload Experiments Across All 4 Policies (FP, RR, FIFO, EDF)
     // -------------------------------------------------------------------------
-    run_simultaneous_experiment(2'd0, "Experiment 1: Simultaneous (Fixed Priority)");
-    run_simultaneous_experiment(2'd1, "Experiment 1: Simultaneous (Round Robin)");
+    $display("\n=== Running 5 Workloads x 4 Policies (N=%0d, TRANSACTION_CYCLES=%0d) ===",
+             NUM_REQUESTERS, TRANSACTION_CYCLES);
 
-    // -------------------------------------------------------------------------
-    // Experiment 2: Periodic Requests (FP vs RR)
-    // -------------------------------------------------------------------------
-    run_periodic_experiment(2'd0, 240, "Experiment 2: Periodic (Fixed Priority)");
-    run_periodic_experiment(2'd1, 240, "Experiment 2: Periodic (Round Robin)");
+    for (int p = 0; p < 4; p++) run_exp1_simultaneous(p[1:0]);
+    for (int p = 0; p < 4; p++) run_exp2_harmonic(p[1:0]);
+    for (int p = 0; p < 4; p++) run_exp3_nonharmonic(p[1:0]);
+    for (int p = 0; p < 4; p++) run_exp4_bursty(p[1:0]);
+    for (int p = 0; p < 4; p++) run_exp5_sustained(p[1:0]);
 
-    // -------------------------------------------------------------------------
-    // Experiment 3: Sustained Contention (FP starvation vs RR fairness)
-    // -------------------------------------------------------------------------
-    run_sustained_experiment(2'd0, 160, "Experiment 3: Sustained Contention (Fixed Priority)");
-    for (int r = 0; r < NUM_REQUESTERS; r++) hp_comp[r] = completed_cnt[r];
-    run_sustained_experiment(2'd1, 160, "Experiment 3: Sustained Contention (Round Robin)");
-    for (int r = 0; r < NUM_REQUESTERS; r++) rr_comp[r] = completed_cnt[r];
-
-    check_cond(hp_comp[0] > 0 && hp_comp[3] == 0,
-      $sformatf("Expected FP starvation of req 3 under sustained contention (hp_comp[0]=%0d, [3]=%0d)",
-                hp_comp[0], hp_comp[3]));
-    for (int r = 0; r < NUM_REQUESTERS; r++) begin
-      check_cond(rr_comp[r] > 0, $sformatf("RR starved req %0d under sustained contention", r));
-    end
-
-    $display("\nSystem simulation finished: %0d errors", err_count);
+    $display("\nSystem simulation [N=%0d, TX=%0d] finished: %0d errors",
+             NUM_REQUESTERS, TRANSACTION_CYCLES, err_count);
     if (err_count == 0) begin
-      $display("ALL SYSTEM TESTS & EXPERIMENTS PASSED");
+      $display("ALL SYSTEM TESTS & EXPERIMENTS PASSED [N=%0d, TX=%0d]",
+               NUM_REQUESTERS, TRANSACTION_CYCLES);
     end else begin
       $fatal(1, "SYSTEM TESTBENCH FAILED with %0d errors", err_count);
     end

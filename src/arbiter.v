@@ -2,19 +2,21 @@ module arbiter #(
   parameter NUM_REQUESTERS = 4,
   parameter ADDR_WIDTH     = 10,
   parameter DATA_WIDTH     = 32,
-  parameter BE_WIDTH       = DATA_WIDTH / 8
+  parameter BE_WIDTH       = DATA_WIDTH / 8,
+  parameter DEADLINE_WIDTH = 16
 )(
   input clk,
   input rstn,
-  input [1:0] policy, // select which policy is used (0: highest_priority, 1: RR, 2: ...)
+  input [1:0] policy, // 0: highest_priority, 1: round_robin, 2: FIFO, 3: EDF
 
-  input   [NUM_REQUESTERS-1:0]            s_req_i, // each bit corresponds to one requester
-  input   [NUM_REQUESTERS*ADDR_WIDTH-1:0] s_addr_i,
-  input   [NUM_REQUESTERS*DATA_WIDTH-1:0] s_data_i,
-  input   [NUM_REQUESTERS*BE_WIDTH-1:0]   s_be_i,
-  input   [NUM_REQUESTERS-1:0]            s_wr_en_i,
-  output  [DATA_WIDTH-1:0]                s_data_o,
-  output reg [NUM_REQUESTERS-1:0]         s_ack_o, // one-hot. While high, indicates requester granted and transaction in progress.
+  input   [NUM_REQUESTERS-1:0]                s_req_i, // each bit corresponds to one requester
+  input   [NUM_REQUESTERS*ADDR_WIDTH-1:0]     s_addr_i,
+  input   [NUM_REQUESTERS*DATA_WIDTH-1:0]     s_data_i,
+  input   [NUM_REQUESTERS*BE_WIDTH-1:0]       s_be_i,
+  input   [NUM_REQUESTERS-1:0]                s_wr_en_i,
+  input   [NUM_REQUESTERS*DEADLINE_WIDTH-1:0] s_deadline_i,
+  output  [DATA_WIDTH-1:0]                    s_data_o,
+  output reg [NUM_REQUESTERS-1:0]             s_ack_o, // one-hot. While high, indicates requester granted and transaction in progress.
 
   input                                   m_ack_i,
   input   [DATA_WIDTH-1:0]                m_data_i,
@@ -33,11 +35,15 @@ localparam DONE = 3;
 
 // --- Policy Determination ---
 wire [NUM_REQUESTERS-1:0] granted; // one-hot selects granted requester
-wire [NUM_REQUESTERS-1:0] HP_granted; 
+wire [NUM_REQUESTERS-1:0] HP_granted;
 wire [NUM_REQUESTERS-1:0] RR_granted;
+wire [NUM_REQUESTERS-1:0] FIFO_granted;
+wire [NUM_REQUESTERS-1:0] EDF_granted;
 wire                      rr_update;
+wire                      fifo_update;
 
-assign rr_update = (state == BUSY) && (m_ack_i == 0) && (policy == 2'd1);
+assign rr_update   = (state == BUSY) && (m_ack_i == 0) && (policy == 2'd1);
+assign fifo_update = (state == BUSY) && (m_ack_i == 0) && (policy == 2'd2);
 
 highest_priority #(NUM_REQUESTERS) HP
 (
@@ -55,7 +61,26 @@ round_robin #(NUM_REQUESTERS) RR
   .granted(RR_granted)
 );
 
-assign granted = (policy == 2'd1) ? RR_granted : HP_granted;
+fifo_arb #(NUM_REQUESTERS) FIFO
+(
+  .clk(clk),
+  .rstn(rstn),
+  .update(fifo_update),
+  .serviced(s_ack_o),
+  .requesters(s_req_i),
+  .granted(FIFO_granted)
+);
+
+edf_arb #(NUM_REQUESTERS, DEADLINE_WIDTH) EDF
+(
+  .requesters(s_req_i),
+  .deadlines(s_deadline_i),
+  .granted(EDF_granted)
+);
+
+assign granted = (policy == 2'd1) ? RR_granted   :
+                 (policy == 2'd2) ? FIFO_granted :
+                 (policy == 2'd3) ? EDF_granted  : HP_granted;
 
 
 // --- Granted Request Info Mux (controlled by latched one-hot s_ack_o) ---

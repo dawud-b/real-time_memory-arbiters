@@ -63,15 +63,15 @@ Cycle `k` denotes the period `[Ck, Ck+1)` driven at rising edge `Ck` (sampled at
 - **Reset (`rstn = 0`)**: Asynchronously clears all control FSM states, `s_ack_o`, `m_req_o`, `resource.ack_o`, and `round_robin.prev_req` (`accept_req -> 0`), aborting any in-flight transaction. BRAM memory contents (`mem`) are unreset so Vivado infers Block RAM.
 
 ### Arbiters (`src/arbiter.v`)
-Slave to requesters, Master to shared resource (`parameter NUM_REQUESTERS = 4, ADDR_WIDTH = 10, DATA_WIDTH = 32, BE_WIDTH = DATA_WIDTH / 8`).
+Slave to requesters, Master to shared resource (`parameter NUM_REQUESTERS = 4, ADDR_WIDTH = 10, DATA_WIDTH = 32, BE_WIDTH = DATA_WIDTH / 8, DEADLINE_WIDTH = 16`).
 
 IO:
 - `clk`
 - `rstn` (active-low asynchronous reset)
-- `policy[1:0]` (`0`: fixed-priority, `1`: round-robin)
+- `policy[1:0]` (`0`: fixed-priority, `1`: round-robin, `2`: FIFO, `3`: EDF)
 - Requester side (`s_`):
   - `s_req_i[NUM_REQUESTERS-1:0]`
-  - `s_addr_i[NUM_REQUESTERS*ADDR_WIDTH-1:0]`, `s_data_i[NUM_REQUESTERS*DATA_WIDTH-1:0]`, `s_be_i[NUM_REQUESTERS*BE_WIDTH-1:0]`, `s_wr_en_i[NUM_REQUESTERS-1:0]` (flattened per-requester request payload)
+  - `s_addr_i[NUM_REQUESTERS*ADDR_WIDTH-1:0]`, `s_data_i[NUM_REQUESTERS*DATA_WIDTH-1:0]`, `s_be_i[NUM_REQUESTERS*BE_WIDTH-1:0]`, `s_wr_en_i[NUM_REQUESTERS-1:0]`, `s_deadline_i[NUM_REQUESTERS*DEADLINE_WIDTH-1:0]` (flattened per-requester request payload & absolute deadline)
   - `s_ack_o[NUM_REQUESTERS-1:0]` one-hot (or none), latched on grant and held while active
   - `s_data_o[DATA_WIDTH-1:0]` (read data pass-through from `m_data_i`)
 - Resource side (`m_`):
@@ -82,11 +82,11 @@ IO:
 FSM:
 - `IDLE`: `s_ack_o=0`, `m_req_o=0`. If `s_req_i != 0`, latch `granted` into `s_ack_o`, set `m_req_o=1` -> `WAIT_ACK`
 - `WAIT_ACK`: hold `s_ack_o` and `m_req_o=1`. If `s_req_i == 0`, clear outputs -> `IDLE`; else if `m_ack_i == 1` -> `BUSY`
-- `BUSY`: hold `s_ack_o` and `m_req_o=1`. If `m_ack_i == 0`, clear `s_ack_o`/`m_req_o` and pulse `rr_update` (when `policy == 1`) -> `DONE`
+- `BUSY`: hold `s_ack_o` and `m_req_o=1`. If `m_ack_i == 0`, clear `s_ack_o`/`m_req_o` and pulse `rr_update` (`policy == 1`) or `fifo_update` (`policy == 2`) -> `DONE`
 - `DONE`: `s_ack_o=0`, `m_req_o=0`. Wait one turnaround cycle for requester to drop `s_req_i` -> `IDLE`
 
 ### System Top-Level (`src/arb_system.v`)
-Structural wrapper connecting `arbiter` (`u_arbiter`) and `resource` (`u_resource`, with internal `bram`), exposing the 4-requester flattened interface, `policy[1:0]`, and `TRANSACTION_CYCLES` parameter.
+Structural wrapper connecting `arbiter` (`u_arbiter`) and `resource` (`u_resource`, with internal `bram`), exposing the `NUM_REQUESTERS`-wide flattened interface, `policy[1:0]`, and `TRANSACTION_CYCLES` parameter.
 
 
 ### Shared Resource (`src/resource.v` + `src/bram.v`)
@@ -128,20 +128,32 @@ Structural/dataflow implementation built around two `highest_priority` instances
 - `HP_MASKED` searches `requesters & ({NUM_REQUESTERS{1'b1}} << accept_req)`; if no request bit at or above `accept_req` is asserted, `HP_UNMASKED` provides wraparound from bit `0`.
 - A `generate` OR-tree encodes the one-hot `serviced` input (`s_ack_o`) back to `serviced_idx`, updating `prev_req` on `posedge clk` only when `update && (|serviced)` so mid-transaction request changes cannot corrupt the pointer.
 
+### FIFO / FCFS (`src/fifo_arb.v`)
+
+Arrival-order arbiter using an `N x N` age matrix (`older`) combined with `highest_priority` tie-breaking:
+- `older[i*N + j]` records whether requester `i` was waiting strictly before requester `j` arrived; simultaneous arrivals break ties by lowest index.
+- On transaction completion (`update && serviced[r]`), requester `r` clears its row (`older[r][*] <= 0`) and drops behind any currently waiting requesters.
+
+### Earliest-Deadline-First (`src/edf_arb.v`)
+
+Combinational `N x N` pairwise comparator operating on `DEADLINE_WIDTH`-bit wrapping absolute timestamps (`deadlines`):
+- Computes modular signed difference `dl_i - dl_j` so timestamps remain valid across 16-bit wraparound for relative deadlines `< 2^(DEADLINE_WIDTH-1)`.
+- Ties (`dl_i == dl_j`) break deterministically by lowest requester index (`i < j`).
+
 ## Verification
 
 ### Arbiter Unit Testbench (`tb/tb_arbiter.sv`)
-Self-checking SystemVerilog unit testbench for `arbiter.v` covering both fixed-priority (`policy = 2'd0`) and round-robin (`policy = 2'd1`) under active-low async `rstn`.
+Parameterized (`NUM_REQUESTERS = 4, 8, 16`) self-checking SystemVerilog unit testbench for `arbiter.v` covering all four policies (`0`: FP, `1`: RR, `2`: FIFO, `3`: EDF) under active-low async `rstn`.
 
 - **Behavioral Models**: Shared-resource BFM (`TRANSACTION_CYCLES = 4`) holds `m_ack_i` high during processing and waits in `RES_RELEASE` until `m_req_o` drops before accepting a new request; requester logic drops `s_req_i[i]` synchronously after `s_ack_o[i]` falls.
-- **Invariant Checks**: Continuously checks for X/Z outputs, one-hot0 `s_ack_o`, `m_req_o` high while granted, mid-transaction grant stability, data-path muxing (`m_addr_o`/`m_data_o`/`m_be_o`/`m_wr_en_o` and `s_data_o`), fixed-priority selection, and round-robin selection against a rotating reference pointer (`rr_exp_ptr`).
-- **Test Cases**:
-  - *Fixed-Priority (Tests 1–7)*: Reset/idle, individual requesters `0..3` with no duplicate service, simultaneous (`4'b1111`), competing subset (`4'b1010`), mid-transaction higher-priority arrival, async reset while `BUSY` + recovery, and `WAIT_ACK` abort cleanup.
-  - *Round-Robin (Tests 8–11)*: Simultaneous requests from reset (`0 -> 1 -> 2 -> 3`), circular search and wraparound, mid-transaction request changes advancing from the serviced requester, and sustained `4'b1111` contention without starvation.
+- **Invariant Checks**: Continuously checks for X/Z outputs, one-hot0 `s_ack_o`, `m_req_o` high while granted, mid-transaction grant stability, data-path muxing (`m_addr_o`/`m_data_o`/`m_be_o`/`m_wr_en_o` and `s_data_o`), fixed-priority selection, round-robin reference pointer (`rr_exp_ptr`), FIFO valid-requester checks, and EDF reference selection.
+- **Test Cases (Tests 1–9)**: Reset/idle, individual requesters `0..N-1` with no duplicate service, HP simultaneous + mid-transaction arrival, async reset while `BUSY` + `WAIT_ACK` abort, RR simultaneous/circular search/wraparound, FIFO staggered arrival (`N-1 -> 2 -> 0`) + fairness, and EDF priority ordering, equal-deadline tie-breaking, and 16-bit timestamp wraparound.
 
-Run with Icarus Verilog:
+Run with Icarus Verilog (`N = 4, 8, 16`):
 ```sh
-iverilog -g2012 -Wall -o /tmp/tb_arbiter.vvp src/highest_priority.v src/round_robin.v src/arbiter.v tb/tb_arbiter.sv && vvp /tmp/tb_arbiter.vvp
+iverilog -g2012 -Wall -o /tmp/tb_arb4.vvp src/highest_priority.v src/round_robin.v src/fifo_arb.v src/edf_arb.v src/arbiter.v tb/tb_arbiter.sv && vvp /tmp/tb_arb4.vvp
+iverilog -g2012 -Wall -P tb_arbiter.NUM_REQUESTERS=8 -o /tmp/tb_arb8.vvp src/highest_priority.v src/round_robin.v src/fifo_arb.v src/edf_arb.v src/arbiter.v tb/tb_arbiter.sv && vvp /tmp/tb_arb8.vvp
+iverilog -g2012 -Wall -P tb_arbiter.NUM_REQUESTERS=16 -o /tmp/tb_arb16.vvp src/highest_priority.v src/round_robin.v src/fifo_arb.v src/edf_arb.v src/arbiter.v tb/tb_arbiter.sv && vvp /tmp/tb_arb16.vvp
 ```
 
 ### Resource Unit Testbench (`tb/tb_resource.sv`)
@@ -153,22 +165,26 @@ iverilog -g2012 -Wall -o /tmp/tb_resource.vvp src/bram.v src/resource.v tb/tb_re
 ```
 
 ### Integrated Experimental Testbench (`tb/tb_system.sv`)
-End-to-end SystemVerilog testbench instantiating `arb_system` (`arbiter` + `resource` + `bram`, plus a second `TRANSACTION_CYCLES = 2` instance) with 4 simulated requester traffic generators and a cycle-accurate monitor.
+Parameterized (`NUM_REQUESTERS = 4, 8, 16`, `TRANSACTION_CYCLES = 2, 4, 8`) end-to-end SystemVerilog testbench instantiating `arb_system` (`arbiter` + `resource` + `bram`, plus a 2-cycle check instance) with `N` simulated requester traffic generators and a cycle-accurate monitor.
 
-- **Metrics & Accounting**: Timestamps request release, grant (`s_ack_o` rising edge), and completion (`s_ack_o` falling edge, Cycle 7) per requester; computes average/max request and completion latencies and deadline-miss rate (`missed / released`, counting overdue pending requests at simulation end as missed).
-- **Validation & Edge Cases**: Verifies uncontended latencies (`req_lat = 1`, `comp_lat = 7`), on-deadline vs. 1-cycle-late classification, end-to-end BRAM write/readback through the arbiter mux, pending-overdue termination, `TRANSACTION_CYCLES = 2` duration scaling, and async reset while active.
-- **Experiments (run identically for `policy = 0` Fixed-Priority and `policy = 1` Round-Robin)**:
-  1. *Simultaneous Requests*: All 4 requesters submit at cycle 0.
-  2. *Periodic Requests (240 cycles)*: Deterministic periods/deadlines `(20/12, 30/20, 40/30, 60/45)` illustrating FP protection of tight-deadline high-priority requesters vs. RR protection of low-priority requesters.
-  3. *Sustained Contention (160 cycles)*: Immediate re-requests upon completion demonstrating FP starvation of lower-priority requesters (`Req 2`, `Req 3` = 0 completions) vs. RR equal distribution across all 4 requesters.
+- **Metrics & Accounting**: Timestamps request release, grant (`s_ack_o` rising edge), and completion (`s_ack_o` falling edge, Cycle 7) per requester; computes average/max request and completion latencies, deadline-miss rate (`missed / released`, counting overdue pending requests at simulation end as missed), throughput (`completed / cycles`), and Jain's Fairness Index.
+- **Validation & Edge Cases**: Verifies uncontended latencies (`req_lat = 1`, `comp_lat = TRANSACTION_CYCLES + 3`), on-deadline vs. 1-cycle-late classification, end-to-end BRAM write/readback through the arbiter mux, pending-overdue termination, and `TRANSACTION_CYCLES = 2` duration scaling.
+- **5 Workload Scenarios (run identically across FP, RR, FIFO, and EDF)**:
+  1. *Simultaneous Burst (Non-Zero Phase)*: Warm-up advances RR pointer to `1`, then all `N` requesters assert concurrently with reverse-index deadlines (tightest on `N-1`); verifies exact analytical bound `max_cl == (N - 1)*(TX + 4) + (TX + 3)`.
+  2. *Harmonic Periodic*: Scaled power-of-2 periods (`32/32/64/64 * SCALE`) with tight constrained deadline (`18 * SCALE`) on low-priority class `3`.
+  3. *Non-Harmonic Periodic*: Coprime periods (`19/29/41/59 * SCALE`) exposing sliding phase beats.
+  4. *Asymmetric Bursty Interference*: High-rate DMA requester (`period = 10 * SCALE`, loose deadline) contending with a low-rate tight-deadline critical requester (`period = 48 * SCALE`, `deadline = 16 * SCALE`).
+  5. *Sustained Contention*: Immediate re-requests across all `N` requesters demonstrating FP starvation (`Jain = 2/N`) vs. `1.000` fairness for RR, FIFO, and EDF.
 
-Run with Icarus Verilog:
+Run with Icarus Verilog (`N = 4, 8, 16` and `TX = 2, 4, 8`):
 ```sh
-iverilog -g2012 -Wall -o /tmp/tb_system.vvp src/highest_priority.v src/round_robin.v src/arbiter.v src/bram.v src/resource.v src/arb_system.v tb/tb_system.sv && vvp /tmp/tb_system.vvp
+iverilog -g2012 -Wall -o /tmp/tb_sys4.vvp src/highest_priority.v src/round_robin.v src/fifo_arb.v src/edf_arb.v src/arbiter.v src/bram.v src/resource.v src/arb_system.v tb/tb_system.sv && vvp /tmp/tb_sys4.vvp
+iverilog -g2012 -Wall -P tb_system.NUM_REQUESTERS=8 -o /tmp/tb_sys8.vvp src/highest_priority.v src/round_robin.v src/fifo_arb.v src/edf_arb.v src/arbiter.v src/bram.v src/resource.v src/arb_system.v tb/tb_system.sv && vvp /tmp/tb_sys8.vvp
+iverilog -g2012 -Wall -P tb_system.NUM_REQUESTERS=16 -o /tmp/tb_sys16.vvp src/highest_priority.v src/round_robin.v src/fifo_arb.v src/edf_arb.v src/arbiter.v src/bram.v src/resource.v src/arb_system.v tb/tb_system.sv && vvp /tmp/tb_sys16.vvp
 ```
 
 ## Remaining
 
 - Run all testbenches in QuestaSim and capture waveform evidence.
-- Complete the experimental analysis and writeup in `main.typ` (Phase 6).
-- Optional extensions (if time permits): Earliest-Deadline-First (`policy = 2`), Vivado BRAM/LUT/FF synthesis comparison, and Arty S7 FPGA demo.
+- Complete the experimental analysis, literature citations, and writeup in `main.typ` (Phase 6).
+- Optional: Vivado BRAM/LUT/FF synthesis comparison and Arty S7 FPGA demo.
