@@ -131,6 +131,10 @@ module tb_resource;
   endtask
 
   initial begin
+`ifdef DUMP_VCD
+    $dumpfile("output/tb_resource.vcd");
+    $dumpvars(0, tb_resource);
+`endif
     err_count = 0;
     req_i     = 1'b0;
     req_1c    = 1'b0;

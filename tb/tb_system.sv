@@ -14,7 +14,7 @@ module tb_system #(
   localparam int UNCONT_COMP    = TRANSACTION_CYCLES + 3; // Cycle 7 when TRANSACTION_CYCLES=4
   localparam int SCALE          = (NUM_REQUESTERS > 4) ? (NUM_REQUESTERS / 4) : 1;
 
-  typedef enum logic [1:0] {MODE_MANUAL, MODE_PERIODIC, MODE_SUSTAINED} traffic_mode_t;
+  typedef enum logic [1:0] {MODE_MANUAL, MODE_PERIODIC, MODE_SUSTAINED, MODE_APERIODIC} traffic_mode_t;
 
   logic                                     clk;
   logic                                     rstn;
@@ -114,6 +114,25 @@ module tb_system #(
       2'd2: return "FIFO";
       2'd3: return "EDF";
       default: return "UNK";
+    endcase
+  endfunction
+
+  function automatic logic is_aperiodic_trigger(input int r, input int unsigned cyc);
+    int grp, base_off;
+    grp = r / 4;
+    if (cyc < grp * 3) return 1'b0;
+    base_off = cyc - (grp * 3);
+    if ((base_off % SCALE) != 0) return 1'b0;
+    base_off = base_off / SCALE;
+    case (r % 4)
+      0: return (base_off == 2 || base_off == 12 || base_off == 22 || base_off == 68 ||
+                 base_off == 78 || base_off == 130 || base_off == 140 || base_off == 148);
+      1: return (base_off == 5 || base_off == 34 || base_off == 71 ||
+                 base_off == 105 || base_off == 142 || base_off == 175);
+      2: return (base_off == 17 || base_off == 50 || base_off == 85 ||
+                 base_off == 118 || base_off == 155 || base_off == 182);
+      3: return (base_off == 12 || base_off == 68 || base_off == 140 || base_off == 175);
+      default: return 1'b0;
     endcase
   endfunction
 
@@ -316,6 +335,20 @@ module tb_system #(
             cur_deadline[r]                                   = abs_dl;
             released_cnt[r]++;
           end
+        end else if (mode == MODE_APERIODIC) begin
+          if (is_aperiodic_trigger(r, next_cyc) && !pending[r] && !just_released[r]) begin
+            abs_dl = next_cyc + deadline_cfg[r];
+            s_addr_i[r*ADDR_WIDTH +: ADDR_WIDTH]             <= ((r & 10'h3FF) << 4) | released_cnt[r][3:0];
+            s_data_i[r*DATA_WIDTH +: DATA_WIDTH]             <= 32'hE000_0000 + (r << 16) + released_cnt[r];
+            s_be_i[r*BE_WIDTH +: BE_WIDTH]                   <= 4'b1111;
+            s_wr_en_i[r]                                     <= 1'b1;
+            s_deadline_i[r*DEADLINE_WIDTH +: DEADLINE_WIDTH] <= abs_dl[DEADLINE_WIDTH-1:0];
+            s_req_i[r]                                       <= 1'b1;
+            pending[r]                                        = 1'b1;
+            cur_release[r]                                    = next_cyc;
+            cur_deadline[r]                                   = abs_dl;
+            released_cnt[r]++;
+          end
         end
       end
 
@@ -470,7 +503,31 @@ module tb_system #(
     end
   endtask
 
+  // Exp 6: Aperiodic / Irregular Event-Driven Arrivals
+  task automatic run_exp6_aperiodic(input logic [1:0] pol);
+    int total_cyc;
+    reset_dut(pol, 3);
+    for (int r = 0; r < NUM_REQUESTERS; r++) begin
+      case (r % 4)
+        0: deadline_cfg[r] = 40 * SCALE;
+        1: deadline_cfg[r] = 28 * SCALE;
+        2: deadline_cfg[r] = 32 * SCALE;
+        3: deadline_cfg[r] = 16 * SCALE;
+      endcase
+    end
+    total_cyc  = 200 * SCALE;
+    mode       = MODE_APERIODIC;
+    monitor_en = 1'b1;
+    repeat (total_cyc) @(posedge clk);
+    #1;
+    finalize_and_report("Exp6_Aperiodic", (NUM_REQUESTERS <= 4));
+  endtask
+
   initial begin
+`ifdef DUMP_VCD
+    $dumpfile("output/tb_system.vcd");
+    $dumpvars(0, tb_system);
+`endif
     err_count = 0;
     policy    = 2'd0;
 
@@ -525,7 +582,7 @@ module tb_system #(
     // -------------------------------------------------------------------------
     // Run All 5 Workload Experiments Across All 4 Policies (FP, RR, FIFO, EDF)
     // -------------------------------------------------------------------------
-    $display("\n=== Running 5 Workloads x 4 Policies (N=%0d, TRANSACTION_CYCLES=%0d) ===",
+    $display("\n=== Running 6 Workloads x 4 Policies (N=%0d, TRANSACTION_CYCLES=%0d) ===",
              NUM_REQUESTERS, TRANSACTION_CYCLES);
 
     for (int p = 0; p < 4; p++) run_exp1_simultaneous(p[1:0]);
@@ -533,6 +590,7 @@ module tb_system #(
     for (int p = 0; p < 4; p++) run_exp3_nonharmonic(p[1:0]);
     for (int p = 0; p < 4; p++) run_exp4_bursty(p[1:0]);
     for (int p = 0; p < 4; p++) run_exp5_sustained(p[1:0]);
+    for (int p = 0; p < 4; p++) run_exp6_aperiodic(p[1:0]);
 
     $display("\nSystem simulation [N=%0d, TX=%0d] finished: %0d errors",
              NUM_REQUESTERS, TRANSACTION_CYCLES, err_count);

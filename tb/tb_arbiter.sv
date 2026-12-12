@@ -294,6 +294,10 @@ module tb_arbiter #(
   endtask
 
   initial begin
+`ifdef DUMP_VCD
+    $dumpfile("output/tb_arbiter.vcd");
+    $dumpvars(0, tb_arbiter);
+`endif
     err_count    = 0;
     tx_count     = 0;
     policy       = 2'd0;

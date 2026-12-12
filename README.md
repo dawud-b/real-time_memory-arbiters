@@ -169,12 +169,13 @@ Parameterized (`NUM_REQUESTERS = 4, 8, 16`, `TRANSACTION_CYCLES = 2, 4, 8`) end-
 
 - **Metrics & Accounting**: Timestamps request release, grant (`s_ack_o` rising edge), and completion (`s_ack_o` falling edge, Cycle 7) per requester; computes average/max request and completion latencies, deadline-miss rate (`missed / released`, counting overdue pending requests at simulation end as missed), throughput (`completed / cycles`), and Jain's Fairness Index.
 - **Validation & Edge Cases**: Verifies uncontended latencies (`req_lat = 1`, `comp_lat = TRANSACTION_CYCLES + 3`), on-deadline vs. 1-cycle-late classification, end-to-end BRAM write/readback through the arbiter mux, pending-overdue termination, and `TRANSACTION_CYCLES = 2` duration scaling.
-- **5 Workload Scenarios (run identically across FP, RR, FIFO, and EDF)**:
+- **6 Workload Scenarios (run identically across FP, RR, FIFO, and EDF)**:
   1. *Simultaneous Burst (Non-Zero Phase)*: Warm-up advances RR pointer to `1`, then all `N` requesters assert concurrently with reverse-index deadlines (tightest on `N-1`); verifies exact analytical bound `max_cl == (N - 1)*(TX + 4) + (TX + 3)`.
   2. *Harmonic Periodic*: Scaled power-of-2 periods (`32/32/64/64 * SCALE`) with tight constrained deadline (`18 * SCALE`) on low-priority class `3`.
   3. *Non-Harmonic Periodic*: Coprime periods (`19/29/41/59 * SCALE`) exposing sliding phase beats.
   4. *Asymmetric Bursty Interference*: High-rate DMA requester (`period = 10 * SCALE`, loose deadline) contending with a low-rate tight-deadline critical requester (`period = 48 * SCALE`, `deadline = 16 * SCALE`).
   5. *Sustained Contention*: Immediate re-requests across all `N` requesters demonstrating FP starvation (`Jain = 2/N`) vs. `1.000` fairness for RR, FIFO, and EDF.
+  6. *Aperiodic Event-Driven*: Irregular sporadic burst clusters (`r % 4 == 0`) colliding with tight-deadline event arrivals (`r % 4 == 3`, `deadline = 16 * SCALE`).
 
 Run with Icarus Verilog (`N = 4, 8, 16` and `TX = 2, 4, 8`):
 ```sh
@@ -185,6 +186,5 @@ iverilog -g2012 -Wall -P tb_system.NUM_REQUESTERS=16 -o /tmp/tb_sys16.vvp src/hi
 
 ## Remaining
 
-- Run all testbenches in QuestaSim and capture waveform evidence.
-- Complete the experimental analysis, literature citations, and writeup in `main.typ` (Phase 6).
+- Insert architecture, FSM, and GTKWave waveform figures into `report/main.typ` and compile with Typst.
 - Optional: Vivado BRAM/LUT/FF synthesis comparison and Arty S7 FPGA demo.
